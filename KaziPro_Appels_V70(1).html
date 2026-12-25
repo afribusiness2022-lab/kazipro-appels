@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="referrer" content="no-referrer"><meta name="robots" content="noindex,nofollow"><title>Appels KaziPro · VELORA</title>
+<style>
+*{box-sizing:border-box} [hidden]{display:none!important}
+:root{font:16px/1.5 system-ui,Segoe UI,sans-serif;color:#eef9f7;background:#0b252f;color-scheme:dark}
+body{margin:0;min-height:100dvh;padding:clamp(12px,4vw,36px);display:grid;place-items:center}
+main{width:min(780px,100%);background:#123742;border:1px solid #2b5359;border-radius:24px;box-shadow:0 20px 80px #0005;padding:clamp(15px,4vw,30px)}
+header{display:flex;justify-content:space-between;align-items:start;gap:15px}header>div{min-width:0}.brand{color:#91e5d2;font-weight:800;letter-spacing:.02em}.kind{font-size:13px;color:#aed5d1;margin-top:3px}h1{font-size:clamp(23px,5vw,34px);margin:12px 0 2px;overflow-wrap:anywhere}#state{font-weight:600;color:#bdebdc;margin:4px 0 12px}#duration{font:600 18px ui-monospace,monospace;color:#b2ffe0}.stage{position:relative;min-height:240px;display:grid;place-items:center;background:#092229;border-radius:16px;overflow:hidden;isolation:isolate}video{display:block;width:100%;object-fit:contain}#remoteVideo{aspect-ratio:16/10;background:#081d25}.avatar{display:grid;justify-items:center;gap:10px;padding:35px;color:#a5c8c7}.avatar-circle{width:86px;height:86px;display:grid;place-items:center;border-radius:50%;background:#235b58;color:#c4fbee;font-size:37px}.preview{position:absolute;bottom:12px;right:12px;max-width:32%;width:180px;border:2px solid #bdede3;background:#123742;border-radius:12px;overflow:hidden}.preview video{aspect-ratio:4/3;object-fit:cover;transform:scaleX(-1)}.preview span{position:absolute;bottom:2px;left:6px;font-size:11px;background:#0009;padding:2px 6px;border-radius:5px}.actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:18px}button{font:600 14px system-ui;padding:12px 15px;min-height:46px;color:#fff;background:#146c60;border:1px solid #409286;border-radius:12px;cursor:pointer;flex:1 1 auto}button:disabled{opacity:.42;cursor:default}button:focus-visible{outline:3px solid #f2cb83;outline-offset:2px}button[aria-pressed=true]{background:#82531f;border-color:#e4ba78}.danger{background:#a52f44;border-color:#dc7c8d}#warning{background:#503922;padding:11px 13px;border:1px solid #99764b;color:#ffe8b8;border-radius:10px;font-size:14px}#help,#network{color:#afd0d0;font-size:13px;margin:12px 0 0}.foot{margin-top:19px;font-size:12px;color:#8fb6b4;border-top:1px solid #2b5359;padding-top:13px}@media(max-width:480px){main{border-radius:17px}.stage{min-height:205px}.actions button{flex:1 1 44%}#start{flex-basis:100%}}
+</style></head>
+<body><main><header><div><div class="brand">KaziPro · VELORA – SPRL</div><div class="kind" id="kind">Connexion</div><h1 id="peer">Votre appel</h1></div><div id="duration"></div></header><p id="state" role="status" aria-live="polite">Connexion à KaziPro…</p>
+<div class="stage"><video id="remoteVideo" autoplay playsinline hidden></video><audio id="remoteAudio" autoplay playsinline></audio><div class="avatar" id="audioAvatar"><div class="avatar-circle" aria-hidden="true">☎</div><span>Conversation privée</span></div><div class="preview" id="preview" hidden><video id="localVideo" autoplay muted playsinline></video><span>Vous</span></div></div>
+<p id="network" aria-live="polite"></p><p id="warning" role="alert" hidden></p><div class="actions"><button id="start" disabled>Démarrer</button><button id="mute" disabled aria-pressed="false">Couper le micro</button><button id="camera" disabled hidden aria-pressed="false">Couper caméra</button><button id="play" hidden>Activer le son</button><button id="stop" class="danger">Raccrocher</button></div><p id="help">Attendez la connexion à votre espace KaziPro.</p><div class="foot">Aucun enregistrement audio ou vidéo. Vous contrôlez votre microphone et votre caméra.</div></main><script>'use strict';
+const $=id=>document.getElementById(id);
+const params=new URLSearchParams(location.hash.slice(1)),nonce=params.get('nonce')||'',parentOrigin=params.get('parent')||'';
+const validParent=/^https:\/\/(?:script\.google\.com|(?:[a-z0-9-]+\.)?script\.googleusercontent\.com|[a-z0-9-]+-script\.googleusercontent\.com)$/i.test(parentOrigin);
+const paired=!!window.opener&&validParent&&/^[A-Za-z0-9_-]{20,80}$/.test(nonce);
+let info=null,pc=null,local=null,remote=null,finished=false,busy=false,started=false,connected=false,remoteSet=false;
+let seq=0,pending=new Map(),sendQueue=[],candidateKeys=new Set(),seenRemote=new Set(),timer=0,waitReady=0,clock=0,since=0,lastOK=0,disconnectAt=0,pollDelay=2500,muted=false,camOff=false;
+let netState='';let requestId=0;
+const live=s=>['RINGING','CONNECTING','ACTIVE'].includes(s);
+const message=(text)=>{$('state').textContent=text;if(paired)post('STATUS',{message:text})};
+const warn=text=>{$('warning').textContent=text||'';$('warning').hidden=!text};
+function post(type,data={}){if(paired){try{window.opener.postMessage({kp70:1,nonce,type,...data},parentOrigin)}catch{}}}
+function rpc(op,payload={}){
+ return new Promise((resolve,reject)=>{
+  const req=String(++requestId)+'-'+Date.now(),timeout=setTimeout(()=>{pending.delete(req);reject(Error('TIMEOUT_SIGNALISATION'))},28000);
+  pending.set(req,{resolve,reject,timeout});post('RPC',{req,op,payload});
+ });
+}
+async function reliable(op,payload){
+ for(let i=0;i<2;i++)try{return await rpc(op,payload)}catch(e){if(finished||i||!/TIMEOUT|Network|réseau|serveur.*occupé|SYSTEME_OCCUPE/i.test(e.message))throw e}
+}
+window.addEventListener('message',e=>{
+ const d=e.data;if(!paired||e.origin!==parentOrigin||e.source!==window.opener||!d||d.kp70!==1||d.nonce!==nonce)return;
+ if(d.type==='INIT'&&!info&&['audio','video'].includes(d.kind)&&/^[A-Za-z0-9_-]{20,80}$/.test(d.id)){
+  info={kind:d.kind,incoming:d.incoming===true,id:d.id,name:String(d.name||'Correspondant').slice(0,120)};
+  clearInterval(waitReady);$('peer').textContent=info.name;$('kind').textContent=info.kind==='video'?'Appel vidéo':'Appel vocal';
+  $('start').textContent=info.incoming?'Accepter et activer les appareils':'Démarrer l’appel';$('start').disabled=false;
+  $('preview').hidden=info.kind!=='video';$('remoteVideo').hidden=info.kind!=='video';$('audioAvatar').hidden=info.kind==='video';$('camera').hidden=info.kind!=='video';
+  message(info.incoming?'Appel entrant — acceptez pour autoriser votre '+(info.kind==='video'?'micro et caméra.':'micro.'):'Prêt à appeler.');
+  $('help').textContent='Acceptez les autorisations du navigateur. Gardez également KaziPro ouvert pendant l’appel.';return;
+ }
+ if(d.type==='RESULT'){const r=pending.get(d.req);if(!r)return;pending.delete(d.req);clearTimeout(r.timeout);if(d.error)r.reject(Error(String(d.error)));else r.resolve(d.data);return}
+ if(d.type==='STOP')finish(String(d.message||'Appel terminé.'),false);
+});
+function releaseMedia(){
+ clearTimeout(timer);clearInterval(clock);clearInterval(waitReady);
+ if(pc){pc.ontrack=null;pc.onicecandidate=null;pc.onconnectionstatechange=null;pc.oniceconnectionstatechange=null;try{pc.close()}catch{}pc=null;}
+ local?.getTracks().forEach(t=>{t.onended=null;t.stop()});local=null;
+ remote?.getTracks().forEach(t=>t.stop());remote=null;
+ for(const id of ['remoteVideo','remoteAudio','localVideo'])$(id).srcObject=null;
+ for(const [id,r] of pending){clearTimeout(r.timeout);r.reject(Error('APPEL_TERMINE'));}pending.clear();
+ $('mute').disabled=true;$('camera').disabled=true;$('play').hidden=true;$('start').disabled=true;$('stop').textContent='Fermer';
+}
+function finish(text,signal=true,decline=false){
+ if(finished)return;finished=true;seq++;message(text);releaseMedia();$('network').textContent='';$('duration').textContent='';
+ if(signal&&paired&&info){post('RPC',{req:'end-'+Date.now(),op:'end',payload:{decline}});}
+}
+function errorText(e){
+ if(e.name==='NotAllowedError'||e.name==='SecurityError')return 'Autorisation refusée. Autorisez le microphone'+(info?.kind==='video'?' et la caméra':'')+' dans le navigateur puis relancez.';
+ if(e.name==='NotFoundError')return 'Micro ou caméra introuvable. Connectez un appareil, puis réessayez.';
+ if(e.name==='NotReadableError')return 'Micro ou caméra occupé ou inaccessible. Fermez les autres applications qui l’utilisent.';
+ if(e.name==='OverconstrainedError')return 'Appareil incompatible avec les réglages. Réessayez avec un autre appareil.';
+ return String(e.message||'Connexion impossible.').slice(0,300);
+}
+function constraints(kind){return {audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true},video:kind==='video'?{width:{ideal:640},height:{ideal:360},frameRate:{ideal:20,max:30},facingMode:'user'}:false}}
+const mediaEl=()=>info?.kind==='video'?$('remoteVideo'):$('remoteAudio');
+async function playRemote(){if(!remote)return;try{await mediaEl().play();$('play').hidden=true}catch{$('play').hidden=false;}}
+$('play').onclick=playRemote;
+function tick(){const t=Math.max(0,Math.floor((Date.now()-since)/1000));$('duration').textContent=String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0');}
+function updateConnection(){
+ if(finished||!pc)return;
+ const st=pc.connectionState,ice=pc.iceConnectionState;
+ const good=st==='connected'||(!st||st==='connecting')&&['connected','completed'].includes(ice);
+ if(good){
+  if(!connected){connected=true;disconnectAt=0;if(!since){since=Date.now();tick();clock=setInterval(tick,1000);}message('En communication');$('network').textContent='Connexion établie';}
+ }else if(st==='failed'||ice==='failed'||st==='disconnected'||ice==='disconnected'){
+  connected=false;if(!disconnectAt)disconnectAt=Date.now();
+  message('Reconnexion en cours…');$('network').textContent='Vérification du réseau';
+ }else if(st==='closed'&&!finished){finish('Connexion fermée.');}
+}
+function enqueue(c){
+ if(!c||!c.candidate)return;
+ const item={candidate:c.candidate,sdpMid:c.sdpMid??null,sdpMLineIndex:c.sdpMLineIndex??null},k=JSON.stringify(item);
+ if(!candidateKeys.has(k)){candidateKeys.add(k);sendQueue.push(item);}
+}
+async function apply(c){
+ if(finished)return;
+ if(!live(c.status)){const labels={DECLINED:'Appel refusé.',MISSED:'Pas de réponse.',CANCELLED:'Appel annulé.',FAILED:'Connexion interrompue. Réessayez.',ENDED:'Appel terminé.'};finish(labels[c.status]||'Appel terminé.',false);post('CLOSE');return}
+ netState=c.status;
+ if(!info.incoming&&c.sdp&&!remoteSet){
+  await pc.setRemoteDescription({type:'answer',sdp:c.sdp});remoteSet=true;message('Connexion au correspondant…');
+ }
+ if(remoteSet){for(const item of c.candidates||[]){
+  const k=JSON.stringify(item);if(seenRemote.has(k))continue;
+  try{await pc.addIceCandidate(item);seenRemote.add(k);}catch(e){if(e.name==='InvalidStateError')continue;seenRemote.add(k);console.warn('Candidat ICE non applicable');}
+ }}
+ if(!connected&&c.status==='RINGING')message('Appel en cours — en attente du correspondant…');
+}
+async function quality(){
+ if(!pc||!connected)return;
+ try{const reports=await pc.getStats();let pair=null;reports.forEach(r=>{if(r.type==='transport'&&r.selectedCandidatePairId)pair=reports.get(r.selectedCandidatePairId)});if(!pair)reports.forEach(r=>{if(r.type==='candidate-pair'&&r.state==='succeeded'&&(r.nominated||r.selected))pair=r});
+ if(pair){const rel=[reports.get(pair.localCandidateId)?.candidateType,reports.get(pair.remoteCandidateId)?.candidateType].includes('relay');$('network').textContent=(rel?'Relais TURN':'Connexion directe')+(pair.currentRoundTripTime!=null?' · '+Math.round(pair.currentRoundTripTime*1000)+' ms':'');}
+ }catch{}
+}
+async function poll(){
+ if(finished||!started||busy)return;busy=true;
+ try{
+  if(info&&window.opener?.closed){finish('KaziPro a été fermé.',false);return}
+  updateConnection();
+  if(disconnectAt&&Date.now()-disconnectAt>40000){finish('Connexion impossible à rétablir. Vérifiez le réseau ou le relais TURN.');return}
+  const batch=sendQueue.slice(0,12);
+  const c=await rpc('sync',{candidates:batch,connected});
+  if(finished)return;lastOK=Date.now();if($('warning').textContent.includes('Nouvelle tentative'))warn('');sendQueue.splice(0,batch.length);await apply(c);
+  if(!finished){if(connected&&sendQueue.length===0)pollDelay=5500;else pollDelay=1600;await quality();}
+ }catch(e){
+  if(!finished){if(/SESSION_|ACCES_INTERDIT|CONTACT_BLOQUE|COMPTE_INDISPONIBLE|CONVERSATION_NON_AUTORISEE/.test(e.message)){finish('Appel terminé : accès ou session non valide.');return}
+   if(Date.now()-lastOK>65000){finish('Signalisation indisponible. Rouvrez KaziPro et réessayez.');return}
+   warn('Réseau temporairement instable. Nouvelle tentative automatique…');pollDelay=3500;
+  }
+ }finally{busy=false;if(!finished)timer=setTimeout(poll,pollDelay);}
+}
+async function begin(){
+ if(!info||finished||started||$('start').disabled)return;
+ $('start').disabled=true;warn('');const gen=++seq;message('Autorisation des appareils…');
+ try{
+  if(!isSecureContext||!navigator.mediaDevices?.getUserMedia||!window.RTCPeerConnection)throw Error('Navigateur ou connexion HTTPS non compatible avec WebRTC.');
+  const policy=document.permissionsPolicy||document.featurePolicy;
+  if(policy?.allowsFeature&&(!policy.allowsFeature('microphone')||(info.kind==='video'&&!policy.allowsFeature('camera'))))throw Error('Le navigateur bloque les appareils dans ce cadre. Ouvrez la page HTTPS dans une fenêtre indépendante.');
+  const stream=await navigator.mediaDevices.getUserMedia(constraints(info.kind));
+  if(finished||gen!==seq){stream.getTracks().forEach(t=>t.stop());return}
+  local=stream;local.getTracks().forEach(t=>{t.onended=()=>{if(!finished)finish('Un appareil a été déconnecté. Appel terminé.')}});
+  if(info.kind==='video'){$('localVideo').srcObject=local;$('localVideo').play().catch(()=>{});}
+  $('mute').disabled=false;$('camera').disabled=info.kind!=='video';message('Préparation de la connexion sécurisée…');
+  const cfg=await reliable('prepare',{});if(finished)return;
+  if(!cfg.turn)warn('Relais TURN non configuré : certains réseaux mobiles peuvent bloquer la connexion.');
+  pc=new RTCPeerConnection({iceServers:cfg.servers,iceTransportPolicy:'all',bundlePolicy:'max-bundle'});
+  const conn=pc;remote=new MediaStream();mediaEl().srcObject=remote;
+  conn.ontrack=e=>{if(finished)return;if(!remote.getTracks().some(t=>t.id===e.track.id))remote.addTrack(e.track);playRemote();};
+  conn.onicecandidate=e=>enqueue(e.candidate);conn.onconnectionstatechange=updateConnection;conn.oniceconnectionstatechange=updateConnection;
+  for(const t of local.getTracks()){
+   const sender=conn.addTrack(t,local);
+   if(t.kind==='video')try{const p=sender.getParameters();if(p.encodings?.length){p.encodings[0].maxBitrate=550000;sender.setParameters(p).catch(()=>{})}}catch{}
+  }
+  if(info.incoming){
+   const c=await reliable('sync',{candidates:[],connected:false});
+   if(finished)return;if(!live(c.status)||c.status!=='RINGING')throw Error('Cet appel n’est plus disponible.');
+   await conn.setRemoteDescription({type:'offer',sdp:c.sdp});remoteSet=true;
+  }
+  if(finished)return;
+  await conn.setLocalDescription(info.incoming?await conn.createAnswer():await conn.createOffer());
+  if(finished)return;
+  const sdp=conn.localDescription.sdp;
+  const c=await reliable(info.incoming?'answer':'start',{sdp});if(finished)return;
+  started=true;lastOK=Date.now();message(info.incoming?'Connexion au correspondant…':'Appel en cours…');
+  await apply(c);if(!finished)poll();
+ }catch(e){if(!finished)finish(errorText(e),true,info?.incoming&&!started);}
+}
+$('start').onclick=begin;
+$('mute').onclick=()=>{muted=!muted;local?.getAudioTracks().forEach(t=>t.enabled=!muted);$('mute').setAttribute('aria-pressed',String(muted));$('mute').textContent=muted?'Réactiver le micro':'Couper le micro'};
+$('camera').onclick=()=>{camOff=!camOff;local?.getVideoTracks().forEach(t=>t.enabled=!camOff);$('camera').setAttribute('aria-pressed',String(camOff));$('camera').textContent=camOff?'Réactiver caméra':'Couper caméra'};
+$('stop').onclick=()=>{if(!finished){finish(info?.incoming&&!started?'Appel refusé.':'Appel terminé.',true,info?.incoming&&!started);return}window.close();};
+window.addEventListener('pagehide',()=>{if(!finished){finished=true;releaseMedia();post('CLOSE')}});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&started&&!finished){clearTimeout(timer);poll();}});
+if(paired){
+ $('start').disabled=true;waitReady=setInterval(()=>{if(!info)post('READY')},700);post('READY');
+ setTimeout(()=>{if(!info&&!finished){warn('KaziPro ne répond pas. Fermez cette fenêtre et relancez l’appel depuis KaziPro.');$('stop').textContent='Fermer'}},20000);
+}else{
+ // Mode autonome de vérification d’hébergement, aucun appel et aucun envoi.
+ $('kind').textContent='Diagnostic des appareils';$('peer').textContent='KaziPro';message('Page HTTPS prête — test local uniquement');
+ $('help').textContent='Ce test n’appelle personne. La vidéo reste sur votre appareil.';
+ $('audioAvatar').hidden=true;$('remoteVideo').hidden=true;$('preview').hidden=false;$('camera').hidden=true;
+ $('start').textContent='Tester le micro et la caméra';$('start').disabled=false;
+ $('start').onclick=async()=>{if(finished||local)return;$('start').disabled=true;try{const stream=await navigator.mediaDevices.getUserMedia(constraints('video'));if(finished){stream.getTracks().forEach(t=>t.stop());return}local=stream;$('localVideo').srcObject=local;await $('localVideo').play();message('Micro et caméra autorisés.');warn('Aucune donnée transmise. Cliquez sur Terminer le test.');$('stop').textContent='Terminer le test';}catch(e){warn(errorText(e));$('start').disabled=false;}};
+}
+</script></body></html>
